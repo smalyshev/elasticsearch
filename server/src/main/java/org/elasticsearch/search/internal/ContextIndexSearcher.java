@@ -204,23 +204,35 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     }
 
     /**
-     * The request circuit breaker for {@code searcher}, or {@code null} when it is not a {@link ContextIndexSearcher} or has no breaker
-     * configured (e.g. percolator or tests). Meant to be called from {@code Query#createWeight} to capture the breaker for later checks.
+     * The request circuit breaker for {@code searcher}, or {@code null} when it is neither a {@link ContextIndexSearcher} nor one of
+     * its {@link #newAccountingSearcher}s, or has no breaker configured (e.g. percolator or tests). Meant to be called from
+     * {@code Query#createWeight} to capture the breaker for later checks.
      */
     @Nullable
     public static CircuitBreaker circuitBreakerOrNull(IndexSearcher searcher) {
-        return searcher instanceof ContextIndexSearcher cis ? cis.executionAccounting.breaker() : null;
+        ContextIndexSearcher cis = accountingOwnerOrNull(searcher);
+        return cis == null ? null : cis.executionAccounting.breaker();
+    }
+
+    /** {@code searcher} itself, or the searcher that created it with {@link #newAccountingSearcher}; {@code null} otherwise. */
+    @Nullable
+    private static ContextIndexSearcher accountingOwnerOrNull(IndexSearcher searcher) {
+        if (searcher instanceof ContextIndexSearcher cis) {
+            return cis;
+        }
+        return searcher instanceof AccountingIndexSearcher accounting ? accounting.owner() : null;
     }
 
     /**
      * Charges the request circuit breaker of {@code searcher} for the execution memory a weight's scorers allocate on a leaf, released
-     * when the leaf is done (see {@link #chargeLeaf}). Charges nothing when {@code searcher} is not a {@link ContextIndexSearcher} or
-     * has no breaker configured. Meant to be called from {@code Query#createWeight} by a query that learns what it allocates only while
-     * scoring. Every wrapper passes the searcher on to its child's {@code createWeight}, so this reaches the query however it is
-     * wrapped, which the charges this searcher applies itself do not.
+     * when the leaf is done (see {@link #chargeLeaf}). Charges nothing when {@code searcher} is neither a {@link ContextIndexSearcher}
+     * nor one of its {@link #newAccountingSearcher}s, or has no breaker configured. Meant to be called from {@code Query#createWeight}
+     * by a query that learns what it allocates only while scoring. Every wrapper passes the searcher on to its child's
+     * {@code createWeight}, so this reaches the query however it is wrapped, which the charges this searcher applies itself do not.
      */
     public static LeafCharger getLeafCharger(IndexSearcher searcher) {
-        if (searcher instanceof ContextIndexSearcher cis && cis.executionAccounting.breaker() != null) {
+        ContextIndexSearcher cis = accountingOwnerOrNull(searcher);
+        if (cis != null && cis.executionAccounting.breaker() != null) {
             // Created before any leaf is entered, so that each leaf is released when it is done rather than on close.
             cis.executionAccounting.ensureCreated();
             return cis::chargeLeaf;
@@ -435,6 +447,66 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     @Nullable
     LongConsumer reserveLeaf(LeafReaderContext ctx, long bytes, String label) {
         return executionAccounting.reserve(ctx, bytes, label);
+    }
+
+    /**
+     * Reserves {@code bytes} on the request circuit breaker under {@code label} until this searcher closes, for memory a rewritten
+     * query keeps for the rest of the request, such as what a join collected. May trip the breaker; in that case nothing is reserved.
+     * No-op when no circuit breaker is configured. Searchers derived with {@link #withQueryCache} charge the same ledger.
+     */
+    public void chargeUntilClose(long bytes, String label) {
+        executionAccounting.chargeUntilClose(bytes, label);
+    }
+
+    /**
+     * Returns a plain {@link IndexSearcher} over this searcher's reader for code that runs a search of its own through
+     * {@link IndexSearcher#search(Query, Collector)}, which this searcher does not support, such as Lucene's {@code JoinUtil}. Like
+     * {@code new IndexSearcher(reader)} it searches on the calling thread with no query cache, but the execution memory of the queries
+     * it scores is charged to this searcher's request circuit breaker, as {@link #createWeight} does, and each leaf's charge is released
+     * once that leaf has been searched.
+     */
+    public IndexSearcher newAccountingSearcher(Similarity similarity) {
+        return new AccountingIndexSearcher(similarity);
+    }
+
+    /**
+     * The searcher behind {@link #newAccountingSearcher}. Its leaves are this searcher's, so its charges land in the same accounting,
+     * but each leaf it searches charges a {@link LeafExecutionScope} of its own, kept apart from the leaf slots of the outer search.
+     */
+    private final class AccountingIndexSearcher extends IndexSearcher {
+
+        AccountingIndexSearcher(Similarity similarity) {
+            super(ContextIndexSearcher.this.getIndexReader());
+            setQueryCache(null);
+            setSimilarity(similarity);
+        }
+
+        ContextIndexSearcher owner() {
+            return ContextIndexSearcher.this;
+        }
+
+        @Override
+        public Weight createWeight(Query query, ScoreMode scoreMode, float boost) throws IOException {
+            return chargingExecutionMemory(query, super.createWeight(query, scoreMode, boost));
+        }
+
+        @Override
+        protected void searchLeaf(LeafReaderContext ctx, int minDocId, int maxDocId, Weight weight, Collector collector)
+            throws IOException {
+            if (executionAccounting.breaker() == null) {
+                super.searchLeaf(ctx, minDocId, maxDocId, weight, collector);
+                return;
+            }
+            LeafExecutionScope scope = new LeafExecutionScope();
+            try {
+                scope.capture(() -> {
+                    super.searchLeaf(ctx, minDocId, maxDocId, weight, collector);
+                    return null;
+                });
+            } finally {
+                scope.release();
+            }
+        }
     }
 
     /** Test-only */

@@ -194,7 +194,8 @@ public class HasParentQueryBuilder extends LeafQueryBuilder<HasParentQueryBuilde
             fieldType.name(),
             score ? ScoreMode.Max : ScoreMode.None,
             fieldData,
-            context.getSearchSimilarity()
+            context.getSearchSimilarity(),
+            NAME
         );
     }
 

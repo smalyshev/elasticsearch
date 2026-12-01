@@ -10,7 +10,9 @@ package org.elasticsearch.join.query;
 
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.OrdinalMap;
+import org.apache.lucene.index.SortedDocValues;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
@@ -18,12 +20,15 @@ import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.join.JoinUtil;
 import org.apache.lucene.search.join.ScoreMode;
 import org.apache.lucene.search.similarities.Similarity;
+import org.apache.lucene.util.LongBitSet;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.fielddata.IndexOrdinalsFieldData;
 import org.elasticsearch.index.fielddata.plain.SortedSetOrdinalsIndexFieldData;
 import org.elasticsearch.index.mapper.MappedFieldType;
@@ -37,12 +42,14 @@ import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.QueryShardException;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.join.mapper.Joiner;
+import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -358,7 +365,8 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
             parentJoinField,
             scoreMode,
             fieldData,
-            context.getSearchSimilarity()
+            context.getSearchSimilarity(),
+            NAME
         );
     }
 
@@ -374,6 +382,10 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
     // TODO: Find a way to remove this query and let doToQuery(...) just return the query from JoinUtil.createJoinQuery(...)
     public static final class LateParsingQuery extends Query {
 
+        private static final long LONG_BIT_SET_SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(LongBitSet.class);
+        /** The block size of the score and occurrence arrays in Lucene's {@code GlobalOrdinalsWithScoreCollector}. */
+        private static final int JOIN_BLOCK_SIZE = 4096;
+
         private final Query toQuery;
         private final Query innerQuery;
         private final int minChildren;
@@ -382,6 +394,7 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
         private final ScoreMode scoreMode;
         private final SortedSetOrdinalsIndexFieldData fieldDataJoin;
         private final Similarity similarity;
+        private final String breakerLabel;
 
         LateParsingQuery(
             Query toQuery,
@@ -391,7 +404,8 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
             String joinField,
             ScoreMode scoreMode,
             SortedSetOrdinalsIndexFieldData fieldData,
-            Similarity similarity
+            Similarity similarity,
+            String breakerLabel
         ) {
             this.toQuery = toQuery;
             this.innerQuery = innerQuery;
@@ -401,8 +415,13 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
             this.scoreMode = scoreMode;
             this.fieldDataJoin = fieldData;
             this.similarity = similarity;
+            this.breakerLabel = breakerLabel;
         }
 
+        /**
+         * Runs the join. On a {@link ContextIndexSearcher}, what the join collects is reserved on the request circuit breaker until the
+         * searcher closes, since the rewritten query keeps it, and the inner query runs on a searcher that charges its execution memory.
+         */
         @Override
         public Query rewrite(IndexSearcher searcher) throws IOException {
             Query rewritten = super.rewrite(searcher);
@@ -411,11 +430,18 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
             }
             IndexReader reader = searcher.getIndexReader();
             if (reader instanceof DirectoryReader) {
-                IndexSearcher indexSearcher = new IndexSearcher(reader);
-                indexSearcher.setQueryCache(null);
-                indexSearcher.setSimilarity(similarity);
                 IndexOrdinalsFieldData indexParentChildFieldData = fieldDataJoin.loadGlobal((DirectoryReader) reader);
                 OrdinalMap ordinalMap = indexParentChildFieldData.getOrdinalMap();
+                IndexSearcher indexSearcher;
+                if (searcher instanceof ContextIndexSearcher contextIndexSearcher) {
+                    long valueCount = joinValueCount(reader, joinField, ordinalMap);
+                    contextIndexSearcher.chargeUntilClose(collectorBytes(valueCount, scoreMode, minChildren, maxChildren), breakerLabel);
+                    indexSearcher = contextIndexSearcher.newAccountingSearcher(similarity);
+                } else {
+                    indexSearcher = new IndexSearcher(reader);
+                    indexSearcher.setQueryCache(null);
+                    indexSearcher.setSimilarity(similarity);
+                }
                 return JoinUtil.createJoinQuery(
                     joinField,
                     innerQuery,
@@ -438,6 +464,48 @@ public class HasChildQueryBuilder extends LeafQueryBuilder<HasChildQueryBuilder>
                     "can't load global ordinals for reader of type: " + searcher.getClass() + " must be a DirectoryReader"
                 );
             }
+        }
+
+        /**
+         * The number of join values {@link JoinUtil} sizes its collector for: the single segment's own ordinals, or the ordinal map's
+         * otherwise. 0 when it collects nothing, because there are no segments or no join values.
+         */
+        static long joinValueCount(IndexReader reader, String joinField, @Nullable OrdinalMap ordinalMap) throws IOException {
+            List<LeafReaderContext> leaves = reader.leaves();
+            if (leaves.size() == 1) {
+                SortedDocValues values = leaves.get(0).reader().getSortedDocValues(joinField);
+                return values == null ? 0 : values.getValueCount();
+            }
+            return leaves.isEmpty() || ordinalMap == null ? 0 : ordinalMap.getValueCount();
+        }
+
+        /**
+         * The heap the collector {@link JoinUtil} picks keeps for {@code valueCount} join values, which the rewritten query holds on to.
+         * Every collector allocates a {@code LongBitSet} of one bit per value up front. Scoring modes add a float per value, and
+         * {@code avg} or a {@code min_children}/{@code max_children} bound an int per value. Those are allocated in blocks of 4096 as the
+         * child query reaches them, which can't be known before the join runs, so every block is counted.
+         */
+        static long collectorBytes(long valueCount, ScoreMode scoreMode, int minChildren, int maxChildren) {
+            if (valueCount <= 0) {
+                return 0;
+            }
+            long bytes = LONG_BIT_SET_SHALLOW_SIZE + RamUsageEstimator.alignObjectSize(
+                RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) Long.BYTES * LongBitSet.bits2words(valueCount)
+            );
+            boolean scores = scoreMode != ScoreMode.None;
+            boolean occurrences = scoreMode == ScoreMode.Avg || minChildren > 1 || maxChildren < Integer.MAX_VALUE;
+            long blocks = (valueCount + JOIN_BLOCK_SIZE - 1) / JOIN_BLOCK_SIZE;
+            // Floats for scores and ints for occurrences take the same 4 bytes.
+            long blockArrays = RamUsageEstimator.alignObjectSize(
+                RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) RamUsageEstimator.NUM_BYTES_OBJECT_REF * blocks
+            ) + blocks * RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) Float.BYTES * JOIN_BLOCK_SIZE);
+            if (scores) {
+                bytes += blockArrays;
+            }
+            if (occurrences) {
+                bytes += blockArrays;
+            }
+            return bytes;
         }
 
         @Override

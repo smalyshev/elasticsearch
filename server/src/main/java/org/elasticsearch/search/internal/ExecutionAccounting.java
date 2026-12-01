@@ -14,13 +14,15 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongConsumer;
 
 /**
  * The request circuit breaker of a {@link ContextIndexSearcher} and the {@link LeafExecutionAccounting} charged against it,
- * created on the first charge. Searchers derived with {@link ContextIndexSearcher#withQueryCache} share the instance of the
- * searcher they were derived from, which is the only one that sets the breaker and closes it.
+ * created on the first charge, plus what is charged until the searcher closes. Searchers derived with
+ * {@link ContextIndexSearcher#withQueryCache} share the instance of the searcher they were derived from, which is the only one
+ * that sets the breaker and closes it.
  */
 final class ExecutionAccounting implements Releasable {
 
@@ -30,6 +32,7 @@ final class ExecutionAccounting implements Releasable {
     @Nullable
     private volatile CircuitBreaker breaker;
     private final AtomicReference<LeafExecutionAccounting> leaves = new AtomicReference<>();
+    private final AtomicLong untilCloseBytes = new AtomicLong();
 
     ExecutionAccounting(int leafCount) {
         this.leafCount = leafCount;
@@ -64,6 +67,19 @@ final class ExecutionAccounting implements Releasable {
         return accounting == null ? null : accounting.reserve(ctx, bytes, label);
     }
 
+    /**
+     * Reserves {@code bytes} under {@code label} until {@link #close()}. No-op without a breaker or when {@code bytes <= 0}.
+     * Propagates {@link org.elasticsearch.common.breaker.CircuitBreakingException} without recording anything if it trips.
+     */
+    void chargeUntilClose(long bytes, String label) {
+        CircuitBreaker current = breaker;
+        if (current == null || bytes <= 0L) {
+            return;
+        }
+        current.addEstimateBytesAndMaybeBreak(bytes, label);
+        untilCloseBytes.addAndGet(bytes);
+    }
+
     Releasable enterLeaf(LeafReaderContext ctx) {
         LeafExecutionAccounting accounting = leaves.get();
         return accounting == null ? NOOP_RELEASABLE : accounting.enterLeaf(ctx);
@@ -93,6 +109,11 @@ final class ExecutionAccounting implements Releasable {
         LeafExecutionAccounting accounting = leaves.getAndSet(null);
         if (accounting != null) {
             accounting.close();
+        }
+        long held = untilCloseBytes.getAndSet(0L);
+        CircuitBreaker current = breaker;
+        if (held > 0L && current != null) {
+            current.addWithoutBreaking(-held);
         }
     }
 }
